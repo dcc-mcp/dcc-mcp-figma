@@ -207,7 +207,7 @@ partial failure receipts, wrong-property rejection and refusal to overwrite an
 existing output directory. This fixture does not establish a native Figma host,
 actual file reopening or cloud persistence.
 
-Native Core 0.20.44 and Node 24 are the local validation baseline. Production
+Native Core 0.22.2 and Node 24 are the local validation baseline. Production
 Python sources retain Python 3.7 syntax; this is not the Creator's native Python
 3.7 aggregate release acceptance. Official MCP trial scripts require its Python
 3.10+ SDK. Source/editable builds use a modern build toolchain: the declared

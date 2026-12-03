@@ -69,7 +69,7 @@ download, install, activate or start the adapter. The Figma preflight has not
 adopted that draft API, and this document does not invoke it. See its pinned
 [staged-launch contract](https://github.com/dcc-mcp/dcc-mcp-runtime/blob/da6cb6024a15941722bb3af7fdd7e61819fadc36/docs/STAGED-LAUNCH.md).
 
-Figma's production dependency remains `dcc-mcp-core>=0.20.44,<0.21`.
+Figma's production dependency remains `dcc-mcp-core>=0.22.2,<0.23.0`.
 The wheel is pure Python and declares Python >=3.7; that declaration does not
 establish a Python 3.7 source install or native aggregate acceptance. The optional
 trial client uses `mcp>=1.27,<2` on Python >=3.10. Pytest and Hatchling are not

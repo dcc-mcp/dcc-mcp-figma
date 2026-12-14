@@ -49,10 +49,20 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
   }
 
   function makeNode({ id, name = 'Existing frame', type = 'FRAME', parent,
-    width = 200, height = 100, x = 5, y = 8 } = {}) {
+    width = 200, height = 100, x = 5, y = 8, characters = 'Synthetic text' } = {}) {
     const values = { name, width, height, x, y, fills: [] };
+    const pluginData = new Map();
     const node = {
       id: id || `1:${nextId++}`, type, parent, children: [], removed: false,
+      getPluginData(key) {
+        calls.push(['node.getPluginData', node.id, key]);
+        return pluginData.get(key) || '';
+      },
+      setPluginData(key, value) {
+        if (typeof key !== 'string' || typeof value !== 'string') throw new Error('invalid plugin data');
+        pluginData.set(key, value);
+        recordWrite(['node.setPluginData', node.id, key, value]);
+      },
       resize(nextWidth, nextHeight) {
         values.width = nextWidth;
         values.height = nextHeight;
@@ -64,6 +74,17 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
         return new Uint8Array([137, 80, 78, 71]);
       },
     };
+    if (type === 'TEXT') {
+      values.characters = characters;
+      Object.defineProperty(node, 'characters', {
+        enumerable: true,
+        get: () => values.characters,
+        set(value) {
+          values.characters = value;
+          recordWrite(['set', node.id, 'characters', value]);
+        },
+      });
+    }
     for (const property of ['name', 'x', 'y', 'fills']) {
       Object.defineProperty(node, property, {
         enumerable: true,

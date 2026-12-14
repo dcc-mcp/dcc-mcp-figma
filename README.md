@@ -25,6 +25,7 @@ local deployment do not establish private-use compliance.
 | Export PNG/SVG | `exportAsync`, byte validation and SHA-256 | Not run |
 | Apply an editable design blueprint | Typed local components, text, layout, variables and geometry | Not run |
 | Read an owned blueprint subtree | Observed IDs and bounded native structure/resource snapshots | Not run |
+| Annotate nodes and edit text in bulk | Markdown review notes in plugin data, bounded batched text edits and cursor scan | Not run |
 | Same-file close/reopen persistence | Reconnect readback script plus independent host evidence | Not run |
 
 The tests execute shipping UI/main/runtime code with an explicitly synthetic
@@ -180,11 +181,11 @@ server or introducing a second script executor.
 
 **Core surface limitation:** Core 0.20.44/0.20.47 also advertise their standard
 job/dynamic-tool/group builtins. Their public API has no switch to advertise
-only this adapter's eight tools. This adapter registers no script executor and
+only this adapter's tools. This adapter registers no script executor and
 the trial client calls only its discovered native tools and Core job polling.
 Core consumes reserved `_meta` transport fields before some Python handlers;
 they never enter plugin parameters and grant no pairing or document authority.
-Do not describe the complete advertised Core surface as eight typed tools. A
+Do not describe the complete advertised Core surface as only the adapter's typed tools. A
 public Core filter is a separate Core-owner concern, not an adapter-private
 monkeypatch or alternate permission path.
 

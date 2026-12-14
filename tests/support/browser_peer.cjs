@@ -86,6 +86,7 @@ async function main() {
     vm.runInContext(code, hostContext);
   } else {
     vm.runInContext(fs.readFileSync(path.join(root, 'plugin/blueprint.js'), 'utf8'), hostContext);
+    vm.runInContext(fs.readFileSync(path.join(root, 'plugin/annotation.js'), 'utf8'), hostContext);
     vm.runInContext(fs.readFileSync(path.join(root, 'plugin/runtime.js'), 'utf8'), hostContext);
     vm.runInContext(fs.readFileSync(path.join(root, 'plugin/main.js'), 'utf8'), hostContext);
   }

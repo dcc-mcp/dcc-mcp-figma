@@ -32,5 +32,12 @@ def test_wheel_excludes_untracked_local_plugin_configuration(tmp_path):
         plugins = {name for name in archive.namelist() if name.startswith("dcc_mcp_figma/plugin/")}
     assert plugins == {
         "dcc_mcp_figma/plugin/" + name
-        for name in ("blueprint.js", "runtime.js", "main.js", "ui.html", "manifest.template.json")
+        for name in (
+            "blueprint.js",
+            "annotation.js",
+            "runtime.js",
+            "main.js",
+            "ui.html",
+            "manifest.template.json",
+        )
     }

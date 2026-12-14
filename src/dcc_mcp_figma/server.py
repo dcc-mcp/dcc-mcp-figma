@@ -18,7 +18,17 @@ _LAUNCH_METADATA_FIELDS = (
     ("DCC_MCP_START_OPERATION_ID", "dcc_mcp_operation_id", 128),
     ("DCC_MCP_START_PROJECT", "dcc_mcp_project", 32768),
 )
-_ASYNC_TOOLS = {"figma_nodes__export", "figma_design__apply_blueprint", "figma_design__read_blueprint"}
+_ASYNC_TOOLS = {
+    "figma_nodes__export",
+    "figma_design__apply_blueprint",
+    "figma_design__read_blueprint",
+    "figma_annotation__set",
+    "figma_annotation__set_multiple",
+    "figma_annotation__read",
+    "figma_text__scan",
+    "figma_text__set",
+    "figma_text__set_multiple",
+}
 
 
 def _launch_metadata():

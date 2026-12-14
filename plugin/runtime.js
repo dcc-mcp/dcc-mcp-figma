@@ -12,6 +12,10 @@ function createFigmaRuntime(figmaApi, options) {
   let initialized = false;
   let knownMarker = null;
   let blueprintEngine = null;
+  let annotationEngine = null;
+  const writeMethods = new Set(["annotation.set", "annotation.set_multiple", "text.set", "text.set_multiple"]);
+  const annotationMethods = new Set(["annotation.set", "annotation.set_multiple", "annotation.read",
+    "text.set", "text.set_multiple", "text.scan"]);
 
   class RuntimeFailure extends Error {
     constructor(code) {
@@ -108,6 +112,17 @@ function createFigmaRuntime(figmaApi, options) {
     }
     return blueprintEngine;
   }
+  function collaborationEngine() {
+    if (!annotationEngine) {
+      const factory = typeof createAnnotationEngine === "function" ? createAnnotationEngine :
+        (typeof require === "function" ? require("./annotation.js").createAnnotationEngine : null);
+      if (typeof factory !== "function") fail("host_error");
+      annotationEngine = factory(figmaApi, {
+        scope, guardedAwait, ensureMarker, boundNode, lookup, fail,
+      });
+    }
+    return annotationEngine;
+  }
   function validate(method, params) {
     const common = ["expected_plugin_instance", "page_id", "document_marker", "deadline_ms"];
     const editable = ["name", "width", "height", "x", "y", "fill"];
@@ -123,6 +138,8 @@ function createFigmaRuntime(figmaApi, options) {
     } else if (method === "design.blueprint.read") {
       fields(params, common.concat(["operation_id", "root_node_id"]), ["limit"]);
       designEngine().validate(method, params);
+    } else if (annotationMethods.has(method)) {
+      collaborationEngine().validate(method, params);
     } else if (method === "node.export") fields(params, common.concat(["node_id", "format"]), []);
     else fail("unsupported_method");
     if (!text(params.expected_plugin_instance, 128) || !text(params.page_id, 200) ||
@@ -213,6 +230,10 @@ function createFigmaRuntime(figmaApi, options) {
         observedReceipt = data.receipt;
       } else if (method === "design.blueprint.read") {
         data = await designEngine().read(context, params);
+      } else if (annotationMethods.has(method)) {
+        applied = writeMethods.has(method);
+        data = await collaborationEngine().execute(context, method, params);
+        if (applied) observedReceipt = data.receipt;
       } else {
         const node = await lookup(context, params.node_id);
         if (node.type !== "FRAME") fail("unsupported_node");
@@ -231,7 +252,7 @@ function createFigmaRuntime(figmaApi, options) {
       return { ok: true, document: info(), data };
     } catch (error) {
       const result = errorResult(error, applied);
-      if (method === "design.blueprint.apply" && observedReceipt && !result.receipt) {
+      if (applied && observedReceipt && !result.receipt) {
         result.receipt = observedReceipt;
       }
       return result;

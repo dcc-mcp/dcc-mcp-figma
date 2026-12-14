@@ -6,7 +6,7 @@ import asyncio
 import time
 from urllib.parse import urlsplit
 
-from .receipts import partial_receipt
+from .receipts import BLUEPRINT_APPLY_METHOD, partial_receipt, write_receipt
 
 NATIVE_TOOLS = {
     "figma_session__status",
@@ -17,6 +17,20 @@ NATIVE_TOOLS = {
     "figma_nodes__export",
     "figma_design__apply_blueprint",
     "figma_design__read_blueprint",
+    "figma_annotation__set",
+    "figma_annotation__set_multiple",
+    "figma_annotation__read",
+    "figma_text__scan",
+    "figma_text__set",
+    "figma_text__set_multiple",
+}
+
+_TOOL_METHODS = {
+    "figma_design__apply_blueprint": BLUEPRINT_APPLY_METHOD,
+    "figma_annotation__set": "annotation.set",
+    "figma_annotation__set_multiple": "annotation.set_multiple",
+    "figma_text__set": "text.set",
+    "figma_text__set_multiple": "text.set_multiple",
 }
 
 
@@ -69,17 +83,18 @@ async def discover(session):
     raise TrialError("The live tool catalog could not be read completely.")
 
 
-def _observed_receipt(result, operation_id):
+def _observed_receipt(result, operation_id, method=None):
     if not isinstance(result, dict) or not isinstance(result.get("context"), dict):
         return None
-    return partial_receipt(result["context"].get("partial_receipt"), operation_id)
+    validator = partial_receipt if method == BLUEPRINT_APPLY_METHOD else write_receipt
+    return validator(result["context"].get("partial_receipt"), operation_id)
 
 
-def _structured(response, operation_id=None):
+def _structured(response, operation_id=None, method=None):
     if response.isError or not isinstance(response.structuredContent, dict):
         raise TrialError(
             "The adapter returned an error or no structured result; stop without replay.",
-            receipt=_observed_receipt(response.structuredContent, operation_id),
+            receipt=_observed_receipt(response.structuredContent, operation_id, method),
         )
     return response.structuredContent
 
@@ -88,8 +103,9 @@ async def invoke(session, catalogue, name, arguments, *, timeout=45):
     """Call once; follow only the Core-owned job polling route, never replay."""
     if name not in NATIVE_TOOLS or name not in catalogue:
         raise TrialError("The requested native tool was not discovered.")
-    operation_id = arguments.get("operation_id") if name == "figma_design__apply_blueprint" else None
-    result = _structured(await session.call_tool(name, arguments), operation_id)
+    method = _TOOL_METHODS.get(name)
+    operation_id = arguments.get("operation_id") if method else None
+    result = _structured(await session.call_tool(name, arguments), operation_id, method)
     if "job_id" in result:
         route = result.get("core_poll")
         if (
@@ -104,12 +120,14 @@ async def invoke(session, catalogue, name, arguments, *, timeout=45):
             raise TrialError("The adapter did not provide a valid Core job polling route.")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            state = _structured(await session.call_tool(route["tool"], route["arguments"]), operation_id)
+            state = _structured(
+                await session.call_tool(route["tool"], route["arguments"]), operation_id, method
+            )
             if state.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
                 if state["status"] != "completed" or not isinstance(state.get("result"), dict):
                     raise TrialError(
                         "The Core job did not complete successfully; stop without replay.",
-                        receipt=_observed_receipt(state.get("result"), operation_id),
+                        receipt=_observed_receipt(state.get("result"), operation_id, method),
                     )
                 result = state["result"]
                 break
@@ -121,6 +139,6 @@ async def invoke(session, catalogue, name, arguments, *, timeout=45):
     if result.get("success") is not True or not isinstance(result.get("context"), dict):
         raise TrialError(
             "The native operation did not return a successful structured envelope.",
-            receipt=_observed_receipt(result, operation_id),
+            receipt=_observed_receipt(result, operation_id, method),
         )
     return result["context"]

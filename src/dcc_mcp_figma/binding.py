@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from dcc_mcp_core import BridgeTimeoutError, ReverseBridgeSession
 
-from .receipts import partial_receipt
+from .receipts import RECEIPT_METHODS, partial_receipt, write_receipt
 
 _METHODS = {
     "document.read",
@@ -23,6 +23,12 @@ _METHODS = {
     "node.export",
     "design.blueprint.apply",
     "design.blueprint.read",
+    "annotation.set",
+    "annotation.set_multiple",
+    "annotation.read",
+    "text.scan",
+    "text.set",
+    "text.set_multiple",
 }
 _RESERVED = {"expected_plugin_instance", "page_id", "document_marker", "deadline_ms"}
 _IDLE_LEASE_SECONDS = 30.0
@@ -248,10 +254,11 @@ class FigmaBinding:
                 )
                 raise BindingError(code, dispatched=True) from None
             observed_receipt = None
-            if method == "design.blueprint.apply" and isinstance(result, dict):
+            if method in RECEIPT_METHODS and isinstance(result, dict):
                 data = result.get("data")
                 candidate = data.get("receipt") if isinstance(data, dict) else result.get("receipt")
-                observed_receipt = partial_receipt(candidate, arguments.get("operation_id"))
+                validator = partial_receipt if method == "design.blueprint.apply" else write_receipt
+                observed_receipt = validator(candidate, arguments.get("operation_id"))
             try:
                 with self._lock:
                     self._current(connection_id)
@@ -263,7 +270,16 @@ class FigmaBinding:
                     if document["page_id"] != record["document"]["page_id"] or "data" not in result:
                         raise BindingError("invalid_response")
                     previous = record["document"]["marker"]
-                    if method in {"frame.create", "frame.update", "design.blueprint.apply"}:
+                    marker_writing = {
+                        "frame.create",
+                        "frame.update",
+                        "design.blueprint.apply",
+                        "annotation.set",
+                        "annotation.set_multiple",
+                        "text.set",
+                        "text.set_multiple",
+                    }
+                    if method in marker_writing:
                         if (
                             document["marker"] is None
                             or previous is not None

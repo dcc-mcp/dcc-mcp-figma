@@ -9,7 +9,9 @@ const NOW = 1_800_000_000_000;
 function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } = {}) {
   const writes = [];
   const calls = [];
-  const hooks = { load: null, lookup: null, export: null, mutation: null };
+  const hooks = { load: null, lookup: null, export: null, mutation: null, loadFont: null };
+  const loadedFonts = new Set();
+  const fontKey = font => font.family + '|' + font.style;
   const nodes = new Map();
   let markerValue = marker;
   let clock = now;
@@ -49,10 +51,21 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
   }
 
   function makeNode({ id, name = 'Existing frame', type = 'FRAME', parent,
-    width = 200, height = 100, x = 5, y = 8 } = {}) {
-    const values = { name, width, height, x, y, fills: [] };
+    width = 200, height = 100, x = 5, y = 8, characters = 'Synthetic text',
+    fontName = { family: 'Inter', style: 'Regular' } } = {}) {
+    const values = { name, width, height, x, y, fills: [], fontName };
+    const pluginData = new Map();
     const node = {
       id: id || `1:${nextId++}`, type, parent, children: [], removed: false,
+      getPluginData(key) {
+        calls.push(['node.getPluginData', node.id, key]);
+        return pluginData.get(key) || '';
+      },
+      setPluginData(key, value) {
+        if (typeof key !== 'string' || typeof value !== 'string') throw new Error('invalid plugin data');
+        pluginData.set(key, value);
+        recordWrite(['node.setPluginData', node.id, key, value]);
+      },
       resize(nextWidth, nextHeight) {
         values.width = nextWidth;
         values.height = nextHeight;
@@ -64,6 +77,25 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
         return new Uint8Array([137, 80, 78, 71]);
       },
     };
+    if (type === 'TEXT') {
+      values.characters = characters;
+      Object.defineProperty(node, 'characters', {
+        enumerable: true,
+        get: () => values.characters,
+        set(value) {
+          // Mirrors Figma: changing characters requires the exact font loaded.
+          if (!loadedFonts.has(fontKey(values.fontName))) {
+            throw new Error('font_not_loaded');
+          }
+          values.characters = value;
+          recordWrite(['set', node.id, 'characters', value]);
+        },
+      });
+      Object.defineProperty(node, 'fontName', {
+        enumerable: true, get: () => values.fontName,
+        set(value) { values.fontName = value; recordWrite(['set', node.id, 'fontName', value]); },
+      });
+    }
     for (const property of ['name', 'x', 'y', 'fills']) {
       Object.defineProperty(node, property, {
         enumerable: true,
@@ -103,6 +135,11 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
     base64Encode(bytes) {
       calls.push(['base64Encode', bytes.byteLength]);
       return Buffer.from(bytes).toString('base64');
+    },
+    async loadFontAsync(font) {
+      calls.push(['loadFontAsync', fontKey(font)]);
+      if (hooks.loadFont) await hooks.loadFont(font);
+      loadedFonts.add(fontKey(font));
     },
   };
   const params = (extra = {}) => ({

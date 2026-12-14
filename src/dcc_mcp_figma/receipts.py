@@ -65,7 +65,11 @@ def write_receipt(value, operation_id):
         return None
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         return None
-    if value["operation_id"] != operation_id or value["stage"] not in _WRITE_STAGES:
+    if (
+        value["operation_id"] != operation_id
+        or not isinstance(value["stage"], str)
+        or value["stage"] not in _WRITE_STAGES
+    ):
         return None
     if type(value["mutation_attempted"]) is not bool:
         return None

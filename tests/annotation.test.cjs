@@ -163,6 +163,96 @@ test('synthetic: invalid collaboration arguments never reach the plugin', async 
   }
 });
 
+test('synthetic: text.set loads the node font before writing characters', async () => {
+  const h = await initialized();
+  const text = h.makeNode({ parent: h.page, type: 'TEXT', name: 'Label', characters: 'Hi',
+    fontName: { family: 'Inter', style: 'Bold' } });
+  const result = await h.runtime.dispatch('text.set', params({
+    operation_id: 'op4', node_id: text.id, characters: 'Bonjour',
+  }));
+  assert.equal(result.ok, true);
+  assert.ok(h.calls.some(call => call[0] === 'loadFontAsync' && call[1] === 'Inter|Bold'));
+  assert.equal(h.nodes.get(text.id).characters, 'Bonjour');
+});
+
+test('synthetic: text.set_multiple loads each font and fails truthfully if a font cannot load', async () => {
+  const h = await initialized();
+  const a = h.makeNode({ parent: h.page, type: 'TEXT', characters: 'a',
+    fontName: { family: 'Inter', style: 'Bold' } });
+  const b = h.makeNode({ parent: h.page, type: 'TEXT', characters: 'b',
+    fontName: { family: 'Serif', style: 'Italic' } });
+  h.hooks.loadFont = async (font) => {
+    if (font.family === 'Serif') throw new Error('synthetic_font_failure');
+  };
+  const result = await h.runtime.dispatch('text.set_multiple', params({
+    operation_id: 'op5', changes: [
+      { node_id: a.id, characters: 'A' }, { node_id: b.id, characters: 'B' },
+    ],
+  }));
+  assert.equal(result.ok, false);
+  assert.equal(result.receipt.operation_id, 'op5');
+  assert.equal(result.receipt.mutation_attempted, true);
+  assert.deepEqual(result.receipt.applied_node_ids, []);
+  assert.equal(h.writes.filter(write => write[0] === 'set' && write[2] === 'characters').length, 0);
+});
+
+test('synthetic: emoji characters are counted in UTF-16 units consistently', async () => {
+  const h = await initialized();
+  const emoji = '😀';
+  const text = h.makeNode({ parent: h.page, type: 'TEXT', characters: emoji });
+  const scan = await h.runtime.dispatch('text.scan', params({}));
+  assert.equal(scan.data.nodes[0].characters_length, 2);
+  assert.equal(scan.data.nodes[0].characters_truncated, false);
+  const write = await h.runtime.dispatch('text.set', params({
+    operation_id: 'op4', node_id: text.id, characters: emoji.repeat(4096),
+  }));
+  assert.equal(write.ok, true);
+  assert.equal(write.data.changes[0].characters.length, 8192);
+});
+
+test('synthetic: scan shrinks pages to fit the transport budget and keeps advancing', async () => {
+  const h = await initialized();
+  const big = '中'.repeat(8192); // 3-byte CJK units push a 200-node page over 2 MiB
+  for (let i = 0; i < 300; i += 1) {
+    h.makeNode({ parent: h.page, type: 'TEXT', name: `T${i}`, characters: big });
+  }
+  let cursor = undefined;
+  let pages = 0;
+  const seen = new Set();
+  while (cursor !== null && pages < 40) {
+    const extra = { limit: 200 };
+    if (cursor !== undefined) extra.cursor = cursor;
+    const result = await h.runtime.dispatch('text.scan', params(extra));
+    assert.equal(result.ok, true);
+    assert.ok(result.data.nodes.length > 0);
+    assert.ok(result.data.nodes.length <= 200);
+    for (const node of result.data.nodes) {
+      assert.ok(!seen.has(node.id));
+      seen.add(node.id);
+    }
+    if (result.data.next_cursor !== null) {
+      assert.ok(Number(result.data.next_cursor) > Number(cursor || 0));
+      assert.ok(Number(result.data.next_cursor) < 4096);
+    }
+    cursor = result.data.next_cursor;
+    pages += 1;
+  }
+  assert.equal(cursor, null);
+  assert.equal(seen.size, 300);
+});
+
+test('synthetic: scan at the node cap never emits an unusable cursor', async () => {
+  const h = await initialized();
+  // Deterministic synthetic cap simulation: 4096 text nodes, one page.
+  for (let i = 0; i < 4096; i += 1) {
+    h.makeNode({ parent: h.page, type: 'TEXT', name: `T${i}`, characters: 'x' });
+  }
+  const result = await h.runtime.dispatch('text.scan', params({ limit: 200 }));
+  assert.equal(result.ok, true);
+  const cursor = result.data.next_cursor;
+  assert.ok(cursor === null || Number(cursor) < 4096);
+});
+
 test('synthetic: text.set on a non-TEXT node fails without writing characters', async () => {
   const h = await initialized();
   const result = await h.runtime.dispatch('text.set', params({

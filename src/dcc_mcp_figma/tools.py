@@ -39,6 +39,21 @@ _MAX_TEXT_LEN = 8192
 _MAX_WRITE_ITEMS = 512
 _MAX_SCAN_LIMIT = 200
 _MAX_SCAN_CURSOR = 4096
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+def _within_budget(data):
+    """Reject any response whose full serialized form exceeds the transport budget.
+
+    The loopback bridge drops bodies over 2 MiB; a write whose readback is larger
+    than that would leave a completed native mutation without a usable receipt.
+    """
+    try:
+        return (
+            len(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")) <= _MAX_RESPONSE_BYTES
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _schema(properties, required=()):
@@ -270,6 +285,16 @@ def _number(value, minimum, maximum):
     return type(value) in (int, float) and math.isfinite(value) and minimum <= value <= maximum
 
 
+def _utf16_length(value):
+    """Count UTF-16 code units, matching the Figma plugin's string length.
+
+    JavaScript strings (and Figma's `characters`) are UTF-16, so a Python
+    code-point count would disagree with the plugin for astral characters such
+    as emoji. Both validation and response checks must use the same unit.
+    """
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _valid_operation(value):
     return isinstance(value, str) and bool(_OPERATION_ID.fullmatch(value)) and value not in _FORBIDDEN_KEYS
 
@@ -285,7 +310,7 @@ def _annotation_item(value):
         or value["key"] in _FORBIDDEN_KEYS
     ):
         raise ValueError("invalid_arguments")
-    if not isinstance(value["markdown"], str) or len(value["markdown"]) > _MAX_ANNOTATION_LEN:
+    if not isinstance(value["markdown"], str) or _utf16_length(value["markdown"]) > _MAX_ANNOTATION_LEN:
         raise ValueError("invalid_arguments")
 
 
@@ -294,7 +319,7 @@ def _text_change(value):
         raise ValueError("invalid_arguments")
     if not isinstance(value["node_id"], str) or not _NODE_ID.fullmatch(value["node_id"]):
         raise ValueError("invalid_arguments")
-    if not isinstance(value["characters"], str) or len(value["characters"]) > _MAX_TEXT_LEN:
+    if not isinstance(value["characters"], str) or _utf16_length(value["characters"]) > _MAX_TEXT_LEN:
         raise ValueError("invalid_arguments")
 
 
@@ -594,13 +619,32 @@ def _blueprint_read_result(data, arguments):
     collection_ids = {item["id"] for item in data["collections"]}
     if any(item.get("collection_id") not in collection_ids for item in data["variables"]):
         raise ValueError("invalid_response")
-    if len(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 2 * 1024 * 1024:
+    if not _within_budget(data):
         raise ValueError("invalid_response")
     return deepcopy(data)
 
 
+def _requested_writes(arguments, method):
+    """Rebuild the exact request as a node_id -> expected-content mapping.
+
+    A completed write result is cross-checked against this mapping so a receipt
+    or `annotations`/`changes` entry for a node or value that was never requested
+    cannot be accepted as a successful response.
+    """
+    if method == "annotation.set":
+        return {arguments["node_id"]: {"key": arguments["key"], "markdown": arguments["markdown"]}}
+    if method == "annotation.set_multiple":
+        return {
+            item["node_id"]: {"key": item["key"], "markdown": item["markdown"]}
+            for item in arguments["annotations"]
+        }
+    if method == "text.set":
+        return {arguments["node_id"]: {"characters": arguments["characters"]}}
+    return {item["node_id"]: {"characters": item["characters"]} for item in arguments["changes"]}
+
+
 def _write_result(data, arguments, method):
-    """Validate a bounded annotation/text write result and its receipt."""
+    """Validate a bounded, request-correlated write result and its receipt."""
     required = {"receipt", "applied_count"}
     if not isinstance(data, dict) or not required <= set(data):
         raise ValueError("invalid_response")
@@ -608,13 +652,32 @@ def _write_result(data, arguments, method):
     if receipt is None or receipt["stage"] != "complete" or not receipt["mutation_attempted"]:
         raise ValueError("invalid_response")
     applied = receipt["applied_node_ids"]
+    failed = receipt["failed_node_ids"]
+    skipped = receipt["skipped_node_ids"]
     count = data["applied_count"]
     if type(count) is not int or count != len(applied) or not 0 <= count <= _MAX_WRITE_ITEMS:
         raise ValueError("invalid_response")
-    if method in {"annotation.set", "text.set"} and count != 1:
+
+    requested = _requested_writes(arguments, method)
+    # The three receipt lists partition the requested nodes exactly: no foreign
+    # node, no omission and no duplicate. A completed write leaves no node failed.
+    touched = applied + failed + skipped
+    if len(touched) != len(set(touched)) or set(touched) != set(requested) or failed:
         raise ValueError("invalid_response")
-    if any(set(receipt[key]) & set(applied) for key in ("failed_node_ids", "skipped_node_ids")):
+
+    # Single-item writes either apply the one node, or (annotations only) skip
+    # it legitimately when the per-node annotation limit is reached. A valid
+    # skip has applied_count 0 and must not be treated as an invalid response.
+    if method == "text.set" and count != 1:
         raise ValueError("invalid_response")
+    if method == "annotation.set":
+        if count == 1 and skipped:
+            raise ValueError("invalid_response")
+        if count == 0 and (len(skipped) != 1 or applied):
+            raise ValueError("invalid_response")
+        if count not in (0, 1):
+            raise ValueError("invalid_response")
+
     if method.startswith("annotation."):
         if "annotations" not in data or not isinstance(data["annotations"], list):
             raise ValueError("invalid_response")
@@ -625,9 +688,9 @@ def _write_result(data, arguments, method):
                 raise ValueError("invalid_response")
             if (
                 not isinstance(item["node_id"], str)
-                or not _NODE_ID.fullmatch(item["node_id"])
+                or item["node_id"] not in requested
                 or not isinstance(item["key"], str)
-                or not _ANNOTATION_KEY.fullmatch(item["key"])
+                or item["key"] != requested[item["node_id"]]["key"]
                 or type(item["created"]) is not bool
             ):
                 raise ValueError("invalid_response")
@@ -637,7 +700,7 @@ def _write_result(data, arguments, method):
             raise ValueError("invalid_response")
         if type(data["skipped_count"]) is not int or not 0 <= data["skipped_count"] <= _MAX_WRITE_ITEMS:
             raise ValueError("invalid_response")
-        if data["skipped_count"] != len(receipt["skipped_node_ids"]):
+        if data["skipped_count"] != len(skipped):
             raise ValueError("invalid_response")
     else:
         if "changes" not in data or not isinstance(data["changes"], list):
@@ -649,16 +712,17 @@ def _write_result(data, arguments, method):
                 raise ValueError("invalid_response")
             if (
                 not isinstance(item["node_id"], str)
-                or not _NODE_ID.fullmatch(item["node_id"])
+                or item["node_id"] not in requested
                 or not isinstance(item["characters"], str)
-                or len(item["characters"]) > _MAX_TEXT_LEN
+                or _utf16_length(item["characters"]) > _MAX_TEXT_LEN
+                or item["characters"] != requested[item["node_id"]]["characters"]
             ):
                 raise ValueError("invalid_response")
         if {item["node_id"] for item in data["changes"]} != set(applied):
             raise ValueError("invalid_response")
         if set(data) != {"receipt", "applied_count", "changes"}:
             raise ValueError("invalid_response")
-    if len(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 2 * 1024 * 1024:
+    if not _within_budget(data):
         raise ValueError("invalid_response")
     return deepcopy(data)
 
@@ -692,7 +756,7 @@ def _annotation_read_result(data, arguments):
                 not isinstance(note["key"], str)
                 or not _ANNOTATION_KEY.fullmatch(note["key"])
                 or not isinstance(note["markdown"], str)
-                or len(note["markdown"]) > _MAX_ANNOTATION_LEN
+                or _utf16_length(note["markdown"]) > _MAX_ANNOTATION_LEN
             ):
                 raise ValueError("invalid_response")
             if any(
@@ -701,7 +765,7 @@ def _annotation_read_result(data, arguments):
                 for field in ("created_at", "updated_at")
             ):
                 raise ValueError("invalid_response")
-    if len(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 2 * 1024 * 1024:
+    if not _within_budget(data):
         raise ValueError("invalid_response")
     return deepcopy(data)
 
@@ -728,7 +792,9 @@ def _text_scan_result(data, arguments):
         not isinstance(data["next_cursor"], str)
         or not re.fullmatch(r"[0-9]{1,5}", data["next_cursor"])
         or int(data["next_cursor"]) <= cursor
-        or int(data["next_cursor"]) > _MAX_SCAN_CURSOR
+        # A cursor at the node cap cannot yield further nodes; emitting it
+        # strands pagination in an endless empty-page loop.
+        or int(data["next_cursor"]) >= _MAX_SCAN_CURSOR
     ):
         raise ValueError("invalid_response")
     seen = set()
@@ -748,17 +814,17 @@ def _text_scan_result(data, arguments):
             or not isinstance(item["name"], str)
             or len(item["name"]) > 512
             or not isinstance(item["characters"], str)
-            or len(item["characters"]) > _MAX_TEXT_LEN
+            or _utf16_length(item["characters"]) > _MAX_TEXT_LEN
             or type(item["characters_length"]) is not int
             or not 0 <= item["characters_length"] <= 1000000
             or type(item["characters_truncated"]) is not bool
         ):
             raise ValueError("invalid_response")
-        expected_truncated = item["characters_length"] != len(item["characters"])
+        expected_truncated = item["characters_length"] != _utf16_length(item["characters"])
         if item["characters_truncated"] != expected_truncated:
             raise ValueError("invalid_response")
         seen.add(item["id"])
-    if len(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 2 * 1024 * 1024:
+    if not _within_budget(data):
         raise ValueError("invalid_response")
     return deepcopy(data)
 

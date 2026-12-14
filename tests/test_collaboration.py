@@ -47,10 +47,11 @@ class SyntheticBinding:
         return deepcopy(self.result)
 
 
-def annotation_data(node_ids=("1:2",), operation_id="op1", **changes):
+def annotation_data(node_ids=("1:2",), operation_id="op1", keys=None, **changes):
+    keys = keys or {node_id: "review" for node_id in node_ids}
     data = {
         "receipt": write_receipt_data(operation_id, node_ids),
-        "annotations": [{"node_id": node_id, "key": "review", "created": True} for node_id in node_ids],
+        "annotations": [{"node_id": node_id, "key": keys[node_id], "created": True} for node_id in node_ids],
         "applied_count": len(node_ids),
         "skipped_count": 0,
     }
@@ -58,10 +59,11 @@ def annotation_data(node_ids=("1:2",), operation_id="op1", **changes):
     return data
 
 
-def text_data(node_ids=("1:2",), operation_id="op2", **changes):
+def text_data(node_ids=("1:2",), operation_id="op2", characters=None, **changes):
+    characters = characters or {node_id: "Bonjour" for node_id in node_ids}
     data = {
         "receipt": write_receipt_data(operation_id, node_ids),
-        "changes": [{"node_id": node_id, "characters": "Bonjour"} for node_id in node_ids],
+        "changes": [{"node_id": node_id, "characters": characters[node_id]} for node_id in node_ids],
         "applied_count": len(node_ids),
     }
     data.update(changes)
@@ -145,7 +147,7 @@ def test_batch_annotation_and_text_are_accepted():
             {"node_id": "1:3", "key": "b", "markdown": "two"},
         ]
     }
-    binding = SyntheticBinding(result=ok(annotation_data(("1:2", "1:3"))))
+    binding = SyntheticBinding(result=ok(annotation_data(("1:2", "1:3"), keys={"1:2": "a", "1:3": "b"})))
     result = FigmaTools(binding).invoke(
         "figma_annotation__set_multiple",
         {"connection_id": CONNECTION, "operation_id": "op1", **ann},
@@ -159,7 +161,7 @@ def test_batch_annotation_and_text_are_accepted():
             {"node_id": "1:3", "characters": "B"},
         ]
     }
-    binding = SyntheticBinding(result=ok(text_data(("1:2", "1:3"))))
+    binding = SyntheticBinding(result=ok(text_data(("1:2", "1:3"), characters={"1:2": "A", "1:3": "B"})))
     result = FigmaTools(binding).invoke(
         "figma_text__set_multiple",
         {"connection_id": CONNECTION, "operation_id": "op2", **changes},
@@ -345,3 +347,148 @@ def test_text_scan_result_validates_cursor_and_truncation():
     result = FigmaTools(binding).invoke("figma_text__scan", {"connection_id": CONNECTION})
     assert result["success"] is True
     assert result["context"]["data"]["next_cursor"] == "1"
+
+
+# --- NACK regression coverage ---
+
+
+def test_write_receipt_rejects_non_string_stage_without_typeerror():
+    """A non-string stage must produce a rejected receipt, not a TypeError."""
+    for stage in (None, 7, [], {}, True):
+        broken = write_receipt_data(stage=stage)
+        assert write_receipt(broken, "op1") is None
+    binding = SyntheticBinding(result=ok(annotation_data(stage=7)))
+    result = FigmaTools(binding).invoke(
+        "figma_annotation__set",
+        {
+            "connection_id": CONNECTION,
+            "operation_id": "op1",
+            "node_id": "1:2",
+            "key": "review",
+            "markdown": "x",
+        },
+    )
+    assert result["success"] is False
+    assert result["error"] == "invalid_response"
+    assert json.dumps(result)  # remains a stable, serializable failure
+
+
+def test_emoji_length_uses_utf16_units_in_both_directions():
+    """Emoji counts as two units; Python and plugin must agree on the bound."""
+    emoji = "\U0001f600"
+    # 8192 UTF-16 units = 4096 emoji; one more is rejected on input.
+    args = {
+        "connection_id": CONNECTION,
+        "operation_id": "op2",
+        "node_id": "1:2",
+        "characters": emoji * 4096,
+    }
+    binding = SyntheticBinding(result=ok(text_data(characters={"1:2": emoji * 4096})))
+    assert FigmaTools(binding).invoke("figma_text__set", args)["success"] is True
+    binding = SyntheticBinding(result=ok(text_data(characters={"1:2": emoji * 4096})))
+    too_long = dict(args, characters=emoji * 4097)
+    result = FigmaTools(binding).invoke("figma_text__set", too_long)
+    assert result["error"] == "invalid_arguments"
+    assert binding.calls == []
+
+    # A scan whose characters_length matches the UTF-16 length is accepted.
+    scan = {
+        "nodes": [
+            {
+                "id": "1:2",
+                "name": "Emoji",
+                "characters": emoji,
+                "characters_length": 2,
+                "characters_truncated": False,
+            }
+        ],
+        "scanned": 1,
+        "next_cursor": None,
+        "truncated": False,
+    }
+    binding = SyntheticBinding(result=ok(scan))
+    assert FigmaTools(binding).invoke("figma_text__scan", {"connection_id": CONNECTION})["success"] is True
+    scan["nodes"][0]["characters_truncated"] = True  # claims truncation of a full string
+    binding = SyntheticBinding(result=ok(scan))
+    assert FigmaTools(binding).invoke("figma_text__scan", {"connection_id": CONNECTION})["success"] is False
+
+
+def test_write_result_cross_checks_request_nodes_and_content():
+    args = {
+        "connection_id": CONNECTION,
+        "operation_id": "op2",
+        "node_id": "1:2",
+        "characters": "Hello",
+    }
+    # Receipt names a node that was never requested.
+    binding = SyntheticBinding(result=ok(text_data(node_ids=("9:9",), characters={"9:9": "Hello"})))
+    assert FigmaTools(binding).invoke("figma_text__set", args)["success"] is False
+    # Receipt content differs from the requested text.
+    binding = SyntheticBinding(result=ok(text_data(characters={"1:2": "Different"})))
+    assert FigmaTools(binding).invoke("figma_text__set", args)["success"] is False
+    # Batch result omits one requested node.
+    batch = {
+        "connection_id": CONNECTION,
+        "operation_id": "op2",
+        "changes": [{"node_id": "1:2", "characters": "A"}, {"node_id": "1:3", "characters": "B"}],
+    }
+    data = text_data(("1:2", "1:3"), characters={"1:2": "A", "1:3": "B"})
+    data["receipt"]["applied_node_ids"] = ["1:2"]
+    data["changes"] = [{"node_id": "1:2", "characters": "A"}]
+    data["applied_count"] = 1
+    binding = SyntheticBinding(result=ok(data))
+    assert FigmaTools(binding).invoke("figma_text__set_multiple", batch)["success"] is False
+
+
+def test_single_annotation_skip_is_accepted_not_invalid_response():
+    """A valid skip (annotation limit reached) is a successful no-op result."""
+    data = annotation_data(node_ids=(), operation_id="op1")
+    data["receipt"]["skipped_node_ids"] = ["1:2"]
+    data["skipped_count"] = 1
+    binding = SyntheticBinding(result=ok(data))
+    result = FigmaTools(binding).invoke(
+        "figma_annotation__set",
+        {
+            "connection_id": CONNECTION,
+            "operation_id": "op1",
+            "node_id": "1:2",
+            "key": "review",
+            "markdown": "x",
+        },
+    )
+    assert result["success"] is True
+    assert result["context"]["data"]["applied_count"] == 0
+    assert result["context"]["data"]["skipped_count"] == 1
+
+
+def test_read_result_over_transport_budget_is_rejected():
+    """A readback larger than the 2 MiB bridge body is an invalid response."""
+    # 128 nodes x 8192-code-point annotations exceeds the bridge body limit.
+    note = {"key": "review", "markdown": "m" * 8192, "created_at": None, "updated_at": None}
+    ids = [f"1:{index}" for index in range(128)]
+    data = {
+        "annotations": [
+            {"node_id": node_id, "annotations": [dict(note, key=f"note{i}") for i in range(4)]}
+            for node_id in ids
+        ],
+        "count": 128,
+    }
+    binding = SyntheticBinding(result=ok(data))
+    result = FigmaTools(binding).invoke(
+        "figma_annotation__read", {"connection_id": CONNECTION, "node_ids": ids}
+    )
+    assert result["success"] is False
+    assert result["error"] == "invalid_response"
+
+
+def test_text_scan_at_node_cap_never_returns_unusable_cursor():
+    """A scan at the 4096-node cap must not emit a cursor that cannot advance."""
+    scan = {
+        "nodes": [],
+        "scanned": 4096,
+        "next_cursor": "4096",
+        "truncated": True,
+    }
+    binding = SyntheticBinding(result=ok(scan))
+    result = FigmaTools(binding).invoke("figma_text__scan", {"connection_id": CONNECTION})
+    assert result["success"] is False  # next_cursor == max cap cannot be consumed

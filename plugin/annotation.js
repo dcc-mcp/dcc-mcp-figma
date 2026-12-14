@@ -20,6 +20,7 @@ function createAnnotationEngine(figmaApi, dependencies) {
   const MAX_TEXT_LEN = 8192;
   const MAX_ANNOTATION_LEN = 8192;
   const MAX_VALUE_BYTES = 2 * 1024 * 1024;
+  const RESPONSE_OVERHEAD_BYTES = 16 * 1024;
   const MAX_ANNOTATIONS_PER_NODE = 64;
   const ANNOTATION_TAG = "dcc_mcp_annotations";
   const TEXT_TAG = "dcc_mcp_text_edits";
@@ -48,6 +49,8 @@ function createAnnotationEngine(figmaApi, dependencies) {
     }
     return size;
   }
+  function utf8Bytes(value) { return utf8Length(JSON.stringify(value)); }
+  function withinBudget(value) { return utf8Bytes(value) <= MAX_VALUE_BYTES - RESPONSE_OVERHEAD_BYTES; }
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
 
   function receipt(operationId, stage) {
@@ -204,12 +207,21 @@ function createAnnotationEngine(figmaApi, dependencies) {
   }
 
   async function setText(context, progress, items) {
+    if (typeof figmaApi.loadFontAsync !== "function") fail("host_error");
     const nodes = [];
     for (const item of items) {
       const node = await lookup(context, item.node_id);
       boundNode(context, node);
       if (node.type !== "TEXT" || typeof node.characters !== "string") invalid();
       nodes.push(node);
+    }
+    // A TEXT node's font must be loaded before its characters can be changed;
+    // otherwise Figma throws and the edit (and its receipt) is lost.
+    for (const node of nodes) {
+      const font = node.fontName;
+      if (!font || typeof font !== "object" || typeof font.family !== "string" ||
+          typeof font.style !== "string") fail("host_error");
+      await guardedAwait(context, () => figmaApi.loadFontAsync(copy(font)));
     }
     const result = [];
     for (let index = 0; index < items.length; index += 1) {
@@ -248,28 +260,44 @@ function createAnnotationEngine(figmaApi, dependencies) {
     const limit = own(params, "limit") ? params.limit : 100;
     const cursor = own(params, "cursor") ? Number(params.cursor) : 0;
     const { collected, visited, exhausted } = flattenTextNodes(context);
-    const slice = collected.slice(cursor, cursor + limit);
-    const nodes = slice.map((node) => {
-      boundNode(context, node);
-      if (typeof node.characters !== "string") fail("host_error");
-      const full = node.characters;
-      const characters = full.slice(0, MAX_TEXT_LEN);
+    const bounded = !exhausted && visited >= MAX_SCAN_NODES;
+    function build(count) {
+      const slice = collected.slice(cursor, cursor + count);
+      const nodes = slice.map((node) => {
+        boundNode(context, node);
+        if (typeof node.characters !== "string") fail("host_error");
+        const full = node.characters;
+        const characters = full.slice(0, MAX_TEXT_LEN);
+        return {
+          id: node.id,
+          name: node.name,
+          characters,
+          characters_length: full.length,
+          characters_truncated: full.length !== characters.length,
+        };
+      });
+      const next = cursor + nodes.length;
+      const more = next < collected.length;
       return {
-        id: node.id,
-        name: node.name,
-        characters,
-        characters_length: full.length,
-        characters_truncated: full.length !== characters.length,
+        nodes,
+        scanned: collected.length,
+        // A cursor is only emitted when it strictly advances and stays within
+        // the reachable range; otherwise pagination could never progress and
+        // the next request would be rejected as an invalid response.
+        next_cursor: more && next > cursor && next < MAX_SCAN_NODES ? String(next) : null,
+        truncated: more || bounded,
       };
-    });
-    const next = cursor + slice.length;
-    const more = next < collected.length || (!exhausted && visited >= MAX_SCAN_NODES);
-    return {
-      nodes,
-      scanned: collected.length,
-      next_cursor: more && next <= MAX_SCAN_NODES ? String(next) : null,
-      truncated: more,
-    };
+    }
+    let result = build(Math.min(limit, collected.length - cursor));
+    // Keep the full serialized page under the transport budget. Shrinking the
+    // page is safe because next_cursor always points at the first unreached node.
+    let count = Math.min(limit, collected.length - cursor);
+    while (!withinBudget(result) && count > 0) {
+      count = Math.floor(count / 2);
+      result = build(count);
+      if (count === 0) break;
+    }
+    return result;
   }
 
   async function readAnnotations(context, params) {
@@ -282,6 +310,10 @@ function createAnnotationEngine(figmaApi, dependencies) {
         key, markdown: store[key].markdown,
         created_at: store[key].created_at, updated_at: store[key].updated_at,
       })) });
+      // Keep the whole response below the transport budget. A node whose notes
+      // would overflow the budget makes the read indeterminate rather than
+      // returning a response the bridge would silently drop.
+      if (!withinBudget({ annotations: result, count: result.length })) fail("host_error");
     }
     return { annotations: result, count: result.length };
   }
@@ -304,7 +336,12 @@ function createAnnotationEngine(figmaApi, dependencies) {
         else data = await setText(context, progress, params.changes);
         scope(context);
         progress.stage = "complete";
-        return { receipt: copy(progress), ...data };
+        const response = { receipt: copy(progress), ...data };
+        // Preflight the full response size. The writes have already happened;
+        // if the receipt would be dropped by the bridge, fail with a small
+        // receipt-bearing error so the caller never loses the mutation receipt.
+        if (!withinBudget(response)) fail("host_error");
+        return response;
       } catch (error) { throw attach(error, progress); }
     }
     if (method === "annotation.read") return await readAnnotations(context, params);

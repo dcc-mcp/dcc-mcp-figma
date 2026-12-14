@@ -196,6 +196,64 @@ test('synthetic: text.set_multiple loads each font and fails truthfully if a fon
   assert.equal(h.writes.filter(write => write[0] === 'set' && write[2] === 'characters').length, 0);
 });
 
+test('synthetic: mixed-font text loads every font before writing characters', async () => {
+  const h = await initialized();
+  const fonts = [
+    { family: 'Inter', style: 'Bold' },
+    { family: 'Serif', style: 'Italic' },
+  ];
+  const text = h.makeNode({
+    parent: h.page, type: 'TEXT', characters: 'Hi', fontRanges: fonts,
+  });
+  const result = await h.runtime.dispatch('text.set', params({
+    operation_id: 'opFont1', node_id: text.id, characters: 'Bonjour',
+  }));
+  assert.equal(result.ok, true);
+  for (const font of fonts) {
+    assert.ok(h.calls.some(call => call[0] === 'loadFontAsync' &&
+      call[1] === font.family + '|' + font.style));
+  }
+  assert.equal(h.nodes.get(text.id).characters, 'Bonjour');
+});
+
+test('synthetic: mixed-font text fails truthfully when a listed font cannot load', async () => {
+  const h = await initialized();
+  const fonts = [
+    { family: 'Inter', style: 'Bold' },
+    { family: 'Serif', style: 'Italic' },
+  ];
+  const text = h.makeNode({
+    parent: h.page, type: 'TEXT', characters: 'Hi', fontRanges: fonts,
+  });
+  h.hooks.loadFont = async (font) => {
+    if (font.family === 'Serif') throw new Error('synthetic_font_failure');
+  };
+  const result = await h.runtime.dispatch('text.set', params({
+    operation_id: 'opFont2', node_id: text.id, characters: 'Bonjour',
+  }));
+  assert.equal(result.ok, false);
+  assert.equal(result.receipt.applied_node_ids.length, 0);
+  assert.equal(h.nodes.get(text.id).characters, 'Hi');
+});
+
+test('synthetic: applied ID is recorded when a post-write metadata step fails', async () => {
+  const h = await initialized();
+  const text = h.makeNode({ parent: h.page, type: 'TEXT', name: 'Label', characters: 'Hi' });
+  // Let the metadata write (TEXT_TAG) fail by making setPluginData throw for it.
+  const original = text.setPluginData;
+  text.setPluginData = (key, value) => {
+    if (key === 'dcc_mcp_text_edits') throw new Error('synthetic_metadata_failure');
+    return original(key, value);
+  };
+  const result = await h.runtime.dispatch('text.set', params({
+    operation_id: 'opApplied1', node_id: text.id, characters: 'Changed',
+  }));
+  assert.equal(result.ok, false);
+  assert.equal(result.receipt.applied_node_ids.length, 1);
+  assert.equal(result.receipt.applied_node_ids[0], text.id);
+  assert.equal(h.nodes.get(text.id).characters, 'Changed');
+});
+
 test('synthetic: emoji characters are counted in UTF-16 units consistently', async () => {
   const h = await initialized();
   const emoji = '😀';
@@ -251,6 +309,51 @@ test('synthetic: scan at the node cap never emits an unusable cursor', async () 
   assert.equal(result.ok, true);
   const cursor = result.data.next_cursor;
   assert.ok(cursor === null || Number(cursor) < 4096);
+});
+
+test('synthetic: oversized projected response is rejected before any write', async () => {
+  const h = await initialized();
+  // Double quotes are escaped to two bytes in JSON, so the echoed response
+  // approaches the bridge limit. 256 nodes x 4060 quotes keeps the request
+  // under the input budget while the projected response exceeds it.
+  const changes = [];
+  for (let i = 0; i < 256; i += 1) {
+    const node = h.makeNode({ parent: h.page, type: 'TEXT', name: `T${i}`, characters: 'x' });
+    changes.push({ node_id: node.id, characters: '"'.repeat(4060) });
+  }
+  const result = await h.runtime.dispatch('text.set_multiple', params({
+    operation_id: 'opBudget1', changes,
+  }));
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'invalid_arguments');
+  assert.ok(!h.marker());
+  assert.equal(h.writes.filter(write => write[0] === 'set' && write[2] === 'characters').length, 0);
+});
+
+test('synthetic: scan truncation never leaves an unpaired surrogate', async () => {
+  const h = await initialized();
+  // One BMP char offsets the emoji so the 8192nd code unit lands on a high
+  // surrogate; a plain slice would cut an emoji in half.
+  const text = h.makeNode({
+    parent: h.page, type: 'TEXT', name: 'Emoji', characters: 'A' + '😀'.repeat(5000),
+  });
+  const result = await h.runtime.dispatch('text.scan', params({ limit: 10 }));
+  assert.equal(result.ok, true);
+  const node = result.data.nodes.find(item => item.id === text.id);
+  assert.equal(node.characters_truncated, true);
+  assert.equal(node.characters_length, 1 + 10000);
+  // No unpaired surrogate survives in the truncated characters.
+  assert.deepEqual(Array.from(node.characters).length, 1 + 4095);
+  for (let i = 0; i < node.characters.length; i += 1) {
+    const code = node.characters.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = node.characters.charCodeAt(i + 1);
+      assert.ok(next >= 0xDC00 && next <= 0xDFFF);
+      i += 1;
+    } else {
+      assert.ok(!(code >= 0xDC00 && code <= 0xDFFF));
+    }
+  }
 });
 
 test('synthetic: text.set on a non-TEXT node fails without writing characters', async () => {

@@ -12,6 +12,7 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
   const hooks = { load: null, lookup: null, export: null, mutation: null, loadFont: null };
   const loadedFonts = new Set();
   const fontKey = font => font.family + '|' + font.style;
+  const mixed = Symbol('figma.mixed');
   const nodes = new Map();
   let markerValue = marker;
   let clock = now;
@@ -52,7 +53,7 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
 
   function makeNode({ id, name = 'Existing frame', type = 'FRAME', parent,
     width = 200, height = 100, x = 5, y = 8, characters = 'Synthetic text',
-    fontName = { family: 'Inter', style: 'Regular' } } = {}) {
+    fontName = { family: 'Inter', style: 'Regular' }, fontRanges = null } = {}) {
     const values = { name, width, height, x, y, fills: [], fontName };
     const pluginData = new Map();
     const node = {
@@ -79,12 +80,16 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
     };
     if (type === 'TEXT') {
       values.characters = characters;
+      // Mirrors Figma: changing characters requires the exact font(s) loaded.
+      // A mixed-font node reports figma.mixed and enumerates every used font;
+      // all of them must be loaded before the write is allowed.
+      const requiredFonts = fontRanges || [fontName];
+      if (fontRanges) values.fontName = mixed;
       Object.defineProperty(node, 'characters', {
         enumerable: true,
         get: () => values.characters,
         set(value) {
-          // Mirrors Figma: changing characters requires the exact font loaded.
-          if (!loadedFonts.has(fontKey(values.fontName))) {
+          if (!requiredFonts.every(font => loadedFonts.has(fontKey(font)))) {
             throw new Error('font_not_loaded');
           }
           values.characters = value;
@@ -95,6 +100,12 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
         enumerable: true, get: () => values.fontName,
         set(value) { values.fontName = value; recordWrite(['set', node.id, 'fontName', value]); },
       });
+      if (fontRanges) {
+        node.getRangeAllFontNames = (start, end) => {
+          calls.push(['getRangeAllFontNames', node.id, start, end]);
+          return fontRanges.map(font => ({ ...font }));
+        };
+      }
     }
     for (const property of ['name', 'x', 'y', 'fills']) {
       Object.defineProperty(node, property, {
@@ -120,7 +131,7 @@ function createSyntheticFigma({ marker = '', now = NOW, instanceId = INSTANCE } 
   const otherPage = makePage('0:2', 'Other page');
   const frame = makeNode({ id: '1:1', parent: page });
   figma = {
-    root, currentPage: page,
+    root, currentPage: page, mixed,
     createFrame() {
       const node = makeNode({ name: 'Frame', parent: figma.currentPage,
         width: 100, height: 100, x: 0, y: 0 });

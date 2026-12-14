@@ -49,8 +49,12 @@ def _within_budget(data):
     than that would leave a completed native mutation without a usable receipt.
     """
     try:
+        # Match the plugin's JSON.stringify (compact separators, no spaces);
+        # counting with default separators would overestimate the body and
+        # falsely reject responses that the transport can actually carry.
         return (
-            len(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")) <= _MAX_RESPONSE_BYTES
+            len(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+            <= _MAX_RESPONSE_BYTES
         )
     except (TypeError, ValueError, OverflowError):
         return False

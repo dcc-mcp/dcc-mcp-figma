@@ -53,9 +53,44 @@ function createAnnotationEngine(figmaApi, dependencies) {
   function withinBudget(value) { return utf8Bytes(value) <= MAX_VALUE_BYTES - RESPONSE_OVERHEAD_BYTES; }
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
 
+  // Slice to a UTF-16 code-unit length without leaving a dangling surrogate.
+  // A high surrogate at the cut boundary is dropped so the emitted string is
+  // always well-formed and characters_truncated reflects a real loss.
+  function truncateUnits(value, limit) {
+    if (value.length <= limit) return value;
+    let end = limit;
+    const boundary = value.charCodeAt(limit - 1);
+    if (boundary >= 0xD800 && boundary <= 0xDBFF) end = limit - 1;
+    return value.slice(0, end);
+  }
+
   function receipt(operationId, stage) {
     return { schema_version: 1, operation_id: operationId, stage, mutation_attempted: false,
       completed_steps: 0, applied_node_ids: [], failed_node_ids: [], skipped_node_ids: [] };
+  }
+
+  // Build the largest successful response this request can produce, before any
+  // native mutation. The text characters (and node IDs) are echoed back in the
+  // result, so a request whose projected response exceeds the bridge budget
+  // must be rejected up front; a post-write rejection would drop the receipt.
+  function projectedResponse(method, params) {
+    const items = method === "annotation.set" ? [params]
+      : method === "annotation.set_multiple" ? params.annotations
+        : method === "text.set" ? [params] : params.changes;
+    const nodeIds = items.map(item => item.node_id);
+    const projectedReceipt = {
+      schema_version: 1, operation_id: params.operation_id, stage: "complete",
+      mutation_attempted: true, completed_steps: items.length * 2 + 2,
+      applied_node_ids: nodeIds.slice(), failed_node_ids: [], skipped_node_ids: [],
+    };
+    if (method === "annotation.set" || method === "annotation.set_multiple") {
+      return { receipt: projectedReceipt,
+        annotations: items.map(item => ({ node_id: item.node_id, key: item.key, created: false })),
+        applied_count: items.length, skipped_count: 0 };
+    }
+    return { receipt: projectedReceipt,
+      changes: items.map(item => ({ node_id: item.node_id, characters: item.characters })),
+      applied_count: items.length };
   }
 
   function attach(error, value) {
@@ -173,6 +208,31 @@ function createAnnotationEngine(figmaApi, dependencies) {
     });
   }
 
+  function validFont(font) {
+    return font && typeof font === "object" && typeof font.family === "string" &&
+      typeof font.style === "string" && !forbidden.has(font.family) && !forbidden.has(font.style);
+  }
+
+  // Collect every font a TEXT node uses. node.fontName is figma.mixed when a
+  // node spans multiple fonts; getRangeAllFontNames enumerates them. Unknown
+  // host capabilities fail closed rather than writing with a font unloaded.
+  function textFonts(node) {
+    const fonts = [];
+    function add(font) {
+      if (!validFont(font)) fail("host_error");
+      fonts.push({ family: font.family, style: font.style });
+    }
+    if (node.fontName === figmaApi.mixed) {
+      if (typeof node.getRangeAllFontNames !== "function") fail("host_error");
+      const found = node.getRangeAllFontNames(0, node.characters.length);
+      if (!Array.isArray(found) || found.length === 0) fail("host_error");
+      found.forEach(add);
+    } else {
+      add(node.fontName);
+    }
+    return fonts;
+  }
+
   async function setAnnotations(context, progress, items) {
     const entries = [];
     for (const item of items) {
@@ -199,6 +259,8 @@ function createAnnotationEngine(figmaApi, dependencies) {
         };
       });
       persist(context, progress, entry.node, ANNOTATION_TAG, JSON.stringify(entry.store));
+      // persist has returned: the native store change already happened, so the
+      // node belongs in the receipt even if a later check fails.
       progress.applied_node_ids.push(item.node_id);
       result.push({ node_id: item.node_id, key: item.key, created: creating });
     }
@@ -216,11 +278,17 @@ function createAnnotationEngine(figmaApi, dependencies) {
       nodes.push(node);
     }
     // A TEXT node's font must be loaded before its characters can be changed;
-    // otherwise Figma throws and the edit (and its receipt) is lost.
+    // otherwise Figma throws and the edit (and its receipt) is lost. A node may
+    // use multiple fonts (node.fontName === figma.mixed) or have mixed ranges;
+    // load every font the node uses before any write begins.
+    const fonts = new Map();
     for (const node of nodes) {
-      const font = node.fontName;
-      if (!font || typeof font !== "object" || typeof font.family !== "string" ||
-          typeof font.style !== "string") fail("host_error");
+      for (const font of textFonts(node)) {
+        const key = font.family + "|" + font.style;
+        if (!fonts.has(key)) fonts.set(key, font);
+      }
+    }
+    for (const font of fonts.values()) {
       await guardedAwait(context, () => figmaApi.loadFontAsync(copy(font)));
     }
     const result = [];
@@ -232,11 +300,13 @@ function createAnnotationEngine(figmaApi, dependencies) {
         if (typeof node.characters !== "string") fail("host_error");
         node.characters = item.characters;
       });
+      // The native change has happened. Record the applied ID immediately so a
+      // later scope check or metadata write failure keeps a truthful receipt.
+      progress.applied_node_ids.push(item.node_id);
       if (typeof node.setPluginData === "function") {
         persist(context, progress, node, TEXT_TAG,
           JSON.stringify({ operation_id: progress.operation_id, length: utf8Length(item.characters) }));
       }
-      progress.applied_node_ids.push(item.node_id);
       result.push({ node_id: item.node_id, characters: item.characters });
     }
     return { changes: result, applied_count: result.length };
@@ -267,7 +337,7 @@ function createAnnotationEngine(figmaApi, dependencies) {
         boundNode(context, node);
         if (typeof node.characters !== "string") fail("host_error");
         const full = node.characters;
-        const characters = full.slice(0, MAX_TEXT_LEN);
+        const characters = truncateUnits(full, MAX_TEXT_LEN);
         return {
           id: node.id,
           name: node.name,
@@ -323,6 +393,11 @@ function createAnnotationEngine(figmaApi, dependencies) {
       const progress = receipt(params.operation_id, "preflight");
       try {
         scope(context);
+        // Validate the projected complete response against the bridge budget
+        // before any native mutation. Text and node IDs are echoed back, so a
+        // too-large response would be dropped after the write, losing the
+        // receipt of a change that already happened.
+        if (!withinBudget(projectedResponse(method, params))) fail("invalid_arguments");
         // The marker write (when needed) is itself a mutation. Mark the attempt
         // before it so a scope change during that write keeps a truthful receipt.
         progress.mutation_attempted = true;

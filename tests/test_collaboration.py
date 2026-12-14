@@ -492,3 +492,21 @@ def test_text_scan_at_node_cap_never_returns_unusable_cursor():
     binding = SyntheticBinding(result=ok(scan))
     result = FigmaTools(binding).invoke("figma_text__scan", {"connection_id": CONNECTION})
     assert result["success"] is False  # next_cursor == max cap cannot be consumed
+
+
+def test_response_budget_uses_compact_separators_matching_plugin():
+    """Budget counting must match JSON.stringify, not json.dumps defaults.
+
+    A response just under 2 MiB compact can exceed the limit only when counted
+    with default separators; the adapter must accept the transportable body.
+    """
+    from dcc_mcp_figma.tools import _MAX_RESPONSE_BYTES, _within_budget
+
+    # Build a payload whose compact encoding is under budget but whose default
+    # (spaced) encoding is over it: many small list items maximize the gap.
+    items = ["x" for _ in range((_MAX_RESPONSE_BYTES // 5) + 10)]
+    payload = {"items": items}
+    compact = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    spaced = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    assert compact <= _MAX_RESPONSE_BYTES < spaced
+    assert _within_budget(payload) is True

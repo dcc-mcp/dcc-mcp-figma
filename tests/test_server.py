@@ -95,6 +95,38 @@ class SyntheticBinding:
             data = export_data(arguments["format"])
         elif method == "document.read":
             data = {"nodes": [], "limit": arguments["limit"], "synthetic": True}
+        elif method in {"annotation.set", "text.set"}:
+            node_id = arguments["node_id"]
+            receipt = {
+                "schema_version": 1,
+                "operation_id": arguments["operation_id"],
+                "stage": "complete",
+                "mutation_attempted": True,
+                "completed_steps": 2,
+                "applied_node_ids": [node_id],
+                "failed_node_ids": [],
+                "skipped_node_ids": [],
+            }
+            if method == "annotation.set":
+                data = {
+                    "receipt": receipt,
+                    "annotations": [{"node_id": node_id, "key": arguments["key"], "created": True}],
+                    "applied_count": 1,
+                    "skipped_count": 0,
+                }
+            else:
+                data = {
+                    "receipt": receipt,
+                    "changes": [{"node_id": node_id, "characters": arguments["characters"]}],
+                    "applied_count": 1,
+                }
+        elif method == "annotation.read":
+            data = {
+                "annotations": [{"node_id": n, "annotations": []} for n in arguments["node_ids"]],
+                "count": len(arguments["node_ids"]),
+            }
+        elif method == "text.scan":
+            data = {"nodes": [], "scanned": 0, "next_cursor": None, "truncated": False}
         else:
             data = {"node_id": "1:2", "synthetic": True}
         return {"ok": True, "document": deepcopy(DOCUMENT), "data": data}
@@ -393,5 +425,90 @@ def test_real_core_http_discovers_typed_tools_and_tracks_pairing_gate(tmp_path):
         assert server.readiness.is_ready() is False
         with pytest.raises(RuntimeError):
             server.start()
+
+    asyncio.run(exercise())
+
+
+def test_real_core_http_dispatches_collaboration_tools_as_jobs(tmp_path):
+    """The new annotation/text tools are async Core jobs over real HTTP."""
+    pytest.importorskip("mcp", reason="The official SDK is test-only and is never installed here.")
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    async def exercise():
+        binding = SyntheticBinding()
+        server = FigmaMcpServer(binding, registry_dir=tmp_path)
+        handle = server.start()
+        endpoint = handle.mcp_url()
+        try:
+            async with streamable_http_client(endpoint) as (read, write, _):  # noqa: SIM117
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    catalogue = await session.list_tools()
+                    names = {tool.name for tool in catalogue.tools if tool.name.startswith("figma_")}
+                    for expected in (
+                        "figma_annotation__set",
+                        "figma_annotation__set_multiple",
+                        "figma_annotation__read",
+                        "figma_text__scan",
+                        "figma_text__set",
+                        "figma_text__set_multiple",
+                    ):
+                        assert expected in names
+
+                    async def run_tool(name, arguments, method):
+                        pending = await session.call_tool(name, arguments)
+                        assert pending.structuredContent["status"] == "pending"
+                        poll = pending.structuredContent["core_poll"]
+                        assert poll["owner"] == "core" and poll["tool"] == "jobs_get_status"
+                        terminal = None
+                        for _ in range(100):
+                            job = await session.call_tool(poll["tool"], poll["arguments"])
+                            terminal = job.structuredContent
+                            if terminal["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+                                break
+                            await asyncio.sleep(0.02)
+                        assert terminal["status"] == "completed"
+                        context = terminal["result"]["context"]
+                        assert context["persistence"] == "unverified"
+                        assert binding.calls[-1][1] == method
+                        return context
+
+                    annotation = await run_tool(
+                        "figma_annotation__set",
+                        {
+                            "connection_id": CONNECTION,
+                            "operation_id": "op1",
+                            "node_id": "1:2",
+                            "key": "review",
+                            "markdown": "**Fix**",
+                        },
+                        "annotation.set",
+                    )
+                    assert annotation["data"]["annotations"][0]["key"] == "review"
+                    assert annotation["data"]["receipt"]["applied_node_ids"] == ["1:2"]
+
+                    text = await run_tool(
+                        "figma_text__set",
+                        {
+                            "connection_id": CONNECTION,
+                            "operation_id": "op2",
+                            "node_id": "1:2",
+                            "characters": "Bonjour",
+                        },
+                        "text.set",
+                    )
+                    assert text["data"]["changes"][0]["characters"] == "Bonjour"
+
+                    scan = await run_tool("figma_text__scan", {"connection_id": CONNECTION}, "text.scan")
+                    assert scan["data"]["nodes"] == []
+                    read = await run_tool(
+                        "figma_annotation__read",
+                        {"connection_id": CONNECTION, "node_ids": ["1:2"]},
+                        "annotation.read",
+                    )
+                    assert read["data"]["count"] == 1
+        finally:
+            server.close()
 
     asyncio.run(exercise())

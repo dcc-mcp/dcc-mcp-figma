@@ -36,6 +36,8 @@ def prepare_plugin(plugin_id, bridge_port, output_dir):
     code = (
         (sources / "blueprint.js").read_text(encoding="utf-8")
         + "\n"
+        + (sources / "annotation.js").read_text(encoding="utf-8")
+        + "\n"
         + (sources / "runtime.js").read_text(encoding="utf-8")
         + "\n"
         + (sources / "main.js").read_text(encoding="utf-8")
